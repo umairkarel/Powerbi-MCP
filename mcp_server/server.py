@@ -17,14 +17,12 @@ from mcp_server.tools import (
     get_table_schema,
 )
 
-# Set up logging
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
 logger = logging.getLogger("pbi-mcp")
 
-# Load environment variables from .env file if it exists
 load_dotenv()
 
 
@@ -36,7 +34,6 @@ async def lifespan(server: FastMCP):
     Args:
         server: The FastMCP server instance
     """
-    # Initialize PowerBI client
     xmla_endpoint = os.environ.get("XMLA_ENDPOINT")
     if xmla_endpoint:
         logger.info(f"Using XMLA endpoint from environment: {xmla_endpoint}")
@@ -47,17 +44,13 @@ async def lifespan(server: FastMCP):
     powerbiClient.connect(xmla_endpoint=xmla_endpoint, connection_type="local")
     
     try:
-        # Verify authentication
         await powerbiClient.test_connection()
         logger.info("PowerBI Model connected successfully")
         yield {"powerbi_client": powerbiClient}
     except Exception as e:
         logger.error(f"Error initializing PowerBI client: {e}")
-        # Still yield to allow operation with manual property IDs
         yield {"powerbi_client": powerbiClient}
     finally:
-        # Clean up any resources
-        # await powerbiClient.close()
         logger.info("PowerBI client closed")
 
 
@@ -71,17 +64,14 @@ def create_server(xmla_endpoint: Optional[str] = None) -> FastMCP:
     Returns:
         Configured FastMCP server
     """
-    # Set property ID in environment if provided
     if xmla_endpoint:
         os.environ["XMLA_ENDPOINT"] = xmla_endpoint
     
-    # Create MCP server
     server = FastMCP(
         "PowerBI",
         lifespan=lifespan,
     )
     
-    # Register tools
     server.tool()(discover_tables)
     server.tool()(get_table_schema)
     server.tool()(execute_dax_query)
@@ -128,10 +118,8 @@ def main():
         logger.setLevel(logging.DEBUG)
         logger.debug("Debug logging enabled")
     
-    # Create server
     server = create_server(args.xmla_endpoint)
     
-    # Run with appropriate transport
     if args.transport == "stdio":
         logger.info("Starting server with stdio transport")
         server.run(transport="stdio")

@@ -10,8 +10,41 @@ from pyadomd import Pyadomd
 
 logger = logging.getLogger("pbi-mcp")
 
+
 def discover_tables(ctx: Context) -> List[Dict[str, Any]]:
-    """Discover all user-facing tables in the dataset with their descriptions and relationships"""
+    """
+    Discover all user-visible tables in the connected Power BI dataset.
+
+    This MCP tool:
+    - Connects to the Power BI dataset using the existing ADOMD connection.
+    - Retrieves all table objects excluding internal/system tables.
+    - For each table, it extracts:
+        * Human-readable description (if available)
+        * Relationship metadata between tables
+    - Returns these details as a structured list.
+    - Results are cached in the PowerBIClient instance to avoid redundant lookups.
+
+    Parameters
+    ----------
+    ctx : Context
+        The MCP execution context, which includes the shared lifespan context 
+        containing the PowerBIClient instance.
+
+    Returns
+    -------
+    List[Dict[str, Any]]
+        A list where each item contains:
+        {
+            "name": <table-name>,
+            "description": <table description or fallback>,
+            "relationships": <list of related table relationships>
+        }
+
+    Raises
+    ------
+    Exception
+        If Power BI is not connected or the query fails.
+    """
     powerbi_client = ctx.request_context.lifespan_context["powerbi_client"]
 
     if not powerbi_client.connected:
@@ -39,10 +72,7 @@ def discover_tables(ctx: Context) -> List[Dict[str, Any]]:
                         and not table_name.startswith("DateTableTemplate_")
                         and not row["TABLE_SCHEMA"] == "$SYSTEM"
                     ):
-                        # Get table description from TMSCHEMA_TABLES
-                        table_description = powerbi_client._get_table_description_direct(table_name)
-
-                        # Get relationships for this table
+                        table_description = powerbi_client._get_table_description(table_name)
                         table_relationships = powerbi_client._get_table_relationships(table_name)
 
                         tables_list.append(
@@ -60,8 +90,55 @@ def discover_tables(ctx: Context) -> List[Dict[str, Any]]:
         logger.error(f"Failed to discover tables: {str(e)}")
         raise Exception(f"Failed to discover tables: {str(e)}")
 
+
 def get_table_schema(ctx: Context, table_name: str) -> Dict[str, Any]:
-    """Get schema information for a specific table including description and column descriptions"""
+    """
+    Retrieve schema and metadata for a given Power BI table.
+
+    This MCP tool:
+    - Fetches human-readable table description.
+    - Determines whether the table is a physical data table or a measure table.
+    - For a physical data table:
+        * Executes a lightweight `EVALUATE TOPN(1, <table>)` query to extract column names.
+        * Retrieves column metadata such as:
+            - Column description
+            - Column data types
+    - For measure tables:
+        * Automatically routes to `get_measures_for_table`.
+
+    Parameters
+    ----------
+    ctx : Context
+        MCP execution context.
+    table_name : str
+        Name of the Power BI table to inspect.
+
+    Returns
+    -------
+    Dict[str, Any]
+        If data table:
+            {
+                "table_name": str,
+                "type": "data_table",
+                "description": str,
+                "columns": [
+                    { "name": str, "description": str, "data_type": str }
+                ]
+            }
+
+        If measure table:
+            {
+                "table_name": str,
+                "type": "measure_table",
+                "description": str,
+                "measures": [...]
+            }
+
+    Raises
+    ------
+    Exception
+        If Power BI is not connected or schema retrieval fails.
+    """
     powerbi_client = ctx.request_context.lifespan_context["powerbi_client"]
 
     if not powerbi_client.connected:
@@ -72,37 +149,30 @@ def get_table_schema(ctx: Context, table_name: str) -> Dict[str, Any]:
     try:
         with Pyadomd(powerbi_client.connection_string) as conn:
             cursor = conn.cursor()
+            table_description = powerbi_client._get_table_description(table_name)
 
-            # Get table description
-            table_description = powerbi_client._get_table_description_direct(table_name)
-
-            # Try to get column information
             try:
                 dax_query = f"EVALUATE TOPN(1, '{table_name}')"
                 cursor.execute(dax_query)
                 columns = [desc[0] for desc in cursor.description]
                 cursor.close()
 
-                # Get column descriptions from TMSCHEMA_COLUMNS
                 column_descriptions = powerbi_client._get_column_descriptions(table_name)
 
-                # Create enhanced columns list with descriptions
                 enhanced_columns = []
                 for col_name in columns:
-                    # Find description for this column
                     col_description = None
                     col_data_type = None
 
-                    # Try exact match first
+                    # Attempt exact metadata match
                     for col_info in column_descriptions:
                         if col_info["name"] == col_name:
                             col_description = col_info["description"]
                             col_data_type = col_info["data_type"]
                             break
 
-                    # If no exact match, try partial match (remove table prefix if present)
+                    # Fallback match removing table prefix if needed
                     if not col_description:
-                        # Extract column name from format like "Employee Skills[Id]" -> "Id"
                         if "[" in col_name and "]" in col_name:
                             clean_col_name = col_name.split("[")[1].replace("]", "")
                         else:
@@ -115,7 +185,6 @@ def get_table_schema(ctx: Context, table_name: str) -> Dict[str, Any]:
                                 logger.debug(f"Matched column '{col_name}' with '{clean_col_name}'")
                                 break
 
-                    # Create enhanced column info
                     enhanced_columns.append(
                         {
                             "name": col_name,
@@ -130,8 +199,8 @@ def get_table_schema(ctx: Context, table_name: str) -> Dict[str, Any]:
                     "description": table_description or "No description available",
                     "columns": enhanced_columns,
                 }
-            except Exception as exp:  # noqa: F841
-                # This might be a measure table
+
+            except Exception:
                 cursor.close()
                 measure_info = powerbi_client.get_measures_for_table(table_name)
                 measure_info["description"] = table_description or "No description available"
@@ -143,7 +212,48 @@ def get_table_schema(ctx: Context, table_name: str) -> Dict[str, Any]:
 
 
 def get_measures_for_table(ctx: Context, table_name: str) -> Dict[str, Any]:
-    """Get measures for a measure table"""
+    """
+    Retrieve all DAX measures defined in a given measure group/table.
+
+    This MCP tool:
+    - Locates the table's internal ID from `$SYSTEM.TMSCHEMA_TABLES`.
+    - Fetches all measures from `$SYSTEM.TMSCHEMA_MEASURES` belonging to that table.
+    - Returns clean structured output containing:
+        * Measure name
+        * Raw DAX expression text
+
+    Parameters
+    ----------
+    ctx : Context
+        MCP execution context.
+    table_name : str
+        Name of the table whose measures should be retrieved.
+
+    Returns
+    -------
+    Dict[str, Any]
+        {
+            "table_name": str,
+            "type": "measure_table",
+            "measures": [
+                { "name": str, "dax": str }
+            ]
+        }
+
+        If table not found:
+        {
+            "table_name": str,
+            "type": "unknown",
+            "measures": []
+        }
+
+        If error occurs:
+        {
+            "table_name": str,
+            "type": "error",
+            "error": str
+        }
+    """
     powerbi_client = ctx.request_context.lifespan_context["powerbi_client"]
 
     if not powerbi_client.connected:
@@ -152,7 +262,6 @@ def get_measures_for_table(ctx: Context, table_name: str) -> Dict[str, Any]:
     powerbi_client._check_pyadomd()
     try:
         with Pyadomd(powerbi_client.connection_string) as conn:
-            # Get table ID
             id_cursor = conn.cursor()
             id_query = f"SELECT [ID] FROM $SYSTEM.TMSCHEMA_TABLES WHERE [Name] = '{table_name}'"
             id_cursor.execute(id_query)
@@ -164,9 +273,13 @@ def get_measures_for_table(ctx: Context, table_name: str) -> Dict[str, Any]:
 
             table_id = list(table_id_result)[0]
 
-            # Get measures
             measure_cursor = conn.cursor()
-            measure_query = f"SELECT [Name], [Expression] FROM $SYSTEM.TMSCHEMA_MEASURES WHERE [TableID] = {table_id} ORDER BY [Name]"
+            measure_query = (
+                f"SELECT [Name], [Expression] "
+                f"FROM $SYSTEM.TMSCHEMA_MEASURES "
+                f"WHERE [TableID] = {table_id} "
+                f"ORDER BY [Name]"
+            )
             measure_cursor.execute(measure_query)
             measures = measure_cursor.fetchall()
             measure_cursor.close()
@@ -183,7 +296,34 @@ def get_measures_for_table(ctx: Context, table_name: str) -> Dict[str, Any]:
 
 
 def execute_dax_query(ctx: Context, dax_query: str) -> List[Dict[str, Any]]:
-    """Execute a DAX query and return results"""
+    """
+    Execute any DAX query against the connected Power BI dataset.
+
+    This MCP tool:
+    - Runs a DAX query directly via ADOMD.NET.
+    - Converts the result cursor into a structured list of dictionaries
+      where each dictionary represents one row and keys represent column names.
+
+    Parameters
+    ----------
+    ctx : Context
+        MCP execution context.
+    dax_query : str
+        The raw DAX query to execute.
+
+    Returns
+    -------
+    List[Dict[str, Any]]
+        A list of rows in the format:
+        [
+            { "<column-name>": <value>, ... }
+        ]
+
+    Raises
+    ------
+    Exception
+        If Power BI is not connected or query execution fails.
+    """
     powerbi_client = ctx.request_context.lifespan_context["powerbi_client"]
 
     if not powerbi_client.connected:
@@ -202,10 +342,7 @@ def execute_dax_query(ctx: Context, dax_query: str) -> List[Dict[str, Any]]:
             rows = cursor.fetchall()
             cursor.close()
 
-            # Convert to list of dictionaries
-            results = []
-            for row in rows:
-                results.append(dict(zip(headers, row)))
+            results = [dict(zip(headers, row)) for row in rows]
 
             logger.info(f"Query returned {len(results)} rows")
             return results

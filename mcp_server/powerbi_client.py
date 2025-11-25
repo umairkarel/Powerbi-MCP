@@ -13,7 +13,32 @@ from pyadomd import Pyadomd
 logger = logging.getLogger('pbi-mcp')
 
 class PowerBIClient:
+    """
+    Client for connecting to Power BI XMLA endpoints or local SSAS servers,
+    retrieving metadata such as tables, relationships, and column descriptions.
+
+    The client supports multiple authentication methods including:
+      - Username/password (PublicClientApplication)
+      - Service principal (ConfidentialClientApplication)
+      - Managed Identity (Azure)
+
+    After connecting, metadata queries are executed against system DMV tables
+    such as $SYSTEM.TMSCHEMA_TABLES, TMSCHEMA_COLUMNS, and TMSCHEMA_RELATIONSHIPS.
+    """
+
     def __init__(self):
+        """
+        Initialize the PowerBIClient.
+
+        Creates default empty state for connection and metadata caches.
+
+        Attributes:
+            connection_string (str): Built MSOLAP connection string
+            connected (bool): Tracks whether a successful `test_connection()` has occurred
+            tables (list): Optional cached list of tables discovered
+            metadata (dict): Optional metadata cache for schema downstream
+            _executor (ThreadPoolExecutor): Executor to offload blocking ADO.NET calls
+        """
         self.connection_string = None
         self.connected = False
         self.tables = []
@@ -21,6 +46,15 @@ class PowerBIClient:
         self._executor = ThreadPoolExecutor(max_workers=5)
 
     def _check_pyadomd(self):
+        """
+        Ensure that Pyadomd is installed and importable.
+
+        Raises:
+            Exception: If the Pyadomd runtime is not available.
+
+        This is called before any DB operation involving Pyadomd to ensure
+        dependencies such as ADOMD.NET are properly installed.
+        """
         if Pyadomd is None:
             raise Exception("Pyadomd library not available. Ensure .NET runtime and ADOMD.NET are installed")
 
@@ -37,17 +71,63 @@ class PowerBIClient:
         password: str = None,
     ):
         """
-        Build connection string for Power BI XMLA or Local SSAS.
+        Build a connection string for XMLA-compatible providers.
 
-        connection_type:
-            "powerbi" or "local"
+        Args:
+            xmla_endpoint (str):
+                The hostname or endpoint for:
+                - Power BI XMLA (e.g. `powerbi://api.powerbi.com/...`)
+                - Local SSAS server (e.g. `localhost`, or `SERVER (INSTANCE)`)
 
-        auth_method (when connection_type == "powerbi"):
-            "username_password"
-            "service_principal"
-            "managed_identity"
+            connection_type (str):
+                One of:
+                - "powerbi": Use XMLA endpoint for Power BI Premium
+                - "local"  : Connect to SSAS installed locally
 
-        Does not test the connection — call test_connection() separately.
+            auth_method (str, optional):
+                Required only for Power BI. One of:
+                - "username_password"
+                - "service_principal"
+                - "managed_identity"
+
+            initial_catalog (str, optional):
+                The dataset or database to open.
+
+            tenant_id (str, optional):
+                Azure AD tenant ID
+
+            client_id (str, optional):
+                Application (AAD) client ID
+
+            client_secret (str, optional):
+                Application secret (service principal only)
+
+            username (str, optional):
+                Username for ROPC login
+
+            password (str, optional):
+                Password for ROPC login
+
+        Behavior:
+            - Validates required inputs depending on mode
+            - Authenticates if using Power BI
+            - Builds MSOLAP connection string
+            - Does NOT test connectivity; call `test_connection()` after this
+
+        Raises:
+            ValueError: If required arguments are missing.
+            Exception: If token authentication fails.
+
+        Example:
+            client.connect(
+                xmla_endpoint="powerbi://api.powerbi.com/...",
+                connection_type="powerbi",
+                auth_method="service_principal",
+                tenant_id="xxx",
+                client_id="xxx",
+                client_secret="xxx",
+                initial_catalog="MyDataset"
+            )
         """
         self._check_pyadomd()
 
@@ -132,14 +212,22 @@ class PowerBIClient:
 
     async def test_connection(self) -> bool:
         """
-        Asynchronously tests the connection using the previously built connection_string.
-        Uses run_in_executor to avoid blocking the event loop.
+        Test the connection to the XMLA endpoint asynchronously.
+
+        Behavior:
+            - Attempts opening a Pyadomd connection
+            - Runs in a thread pool via `run_in_executor`
+            - On success, sets `self.connected = True`
 
         Returns:
-            True if connection succeeds.
-        
+            bool: True if the connection succeeds.
+
         Raises:
-            Exception if connection fails.
+            RuntimeError: If `connect()` was not called first.
+            Exception: Any underlying Pyadomd/connection error.
+
+        Example:
+            success = await client.test_connection()
         """
         if not getattr(self, "connection_string", None):
             raise RuntimeError("Connection string is not set. Call connect() first.")
@@ -160,8 +248,24 @@ class PowerBIClient:
         # Offload blocking call to executor
         return await loop.run_in_executor(self._executor, _try_connect)
 
-    def _get_table_description_direct(self, table_name: str) -> Optional[str]:
-        """Get table description using direct Pyadomd connection"""
+    def _get_table_description(self, table_name: str) -> Optional[str]:
+        """
+        Retrieve the description for a specific table (if defined in the model).
+
+        Args:
+            table_name (str): Name of the table.
+
+        Returns:
+            str | None:
+                - Description text if found
+                - None if table not found or has no description
+
+        Behavior:
+            Reads from `$SYSTEM.TMSCHEMA_TABLES` DMV.
+
+        Raises:
+            None – all failures are logged and returned as None.
+        """
         try:
             with Pyadomd(self.connection_string) as conn:
                 cursor = conn.cursor()
@@ -200,7 +304,42 @@ class PowerBIClient:
             return None
 
     def _get_table_relationships(self, table_name: str) -> List[Dict[str, Any]]:
-        """Get relationships for a specific table"""
+        """
+        Fetch all relationships where the given table participates.
+
+        Args:
+            table_name (str): Table to introspect.
+
+        Returns:
+            List[dict]:
+                Each item represents a single logical relationship with keys:
+                - relatedTable (str)
+                - fromColumn (str)
+                - toColumn (str)
+                - cardinality (str: "One-to-Many", etc.)
+                - isActive (bool)
+                - crossFilterDirection (str)
+                - relationshipType (str)
+
+        Behavior:
+            - Identifies the table ID from TMSCHEMA_TABLES
+            - Reads incoming and outgoing references from TMSCHEMA_RELATIONSHIPS
+            - Does multiple dimension lookups to resolve names
+
+        Failures:
+            - Logged and empty list returned
+
+        Example entry:
+            {
+                "relatedTable": "Customers",
+                "fromColumn": "CustomerID",
+                "toColumn": "ID",
+                "cardinality": "Many-to-One",
+                "isActive": True,
+                "crossFilterDirection": "Single",
+                "relationshipType": "Many-to-One"
+            }
+        """
         try:
             with Pyadomd(self.connection_string) as conn:
                 # First get the table ID
@@ -383,7 +522,28 @@ class PowerBIClient:
             return []
 
     def _get_column_descriptions(self, table_name: str) -> List[Dict[str, Any]]:
-        """Get column descriptions for a specific table"""
+        """
+        Retrieve column descriptions and metadata for a given table.
+
+        Args:
+            table_name (str): Name of the table.
+
+        Returns:
+            List[dict]:
+                Each element contains:
+
+                {
+                    "name": str,          # Column name
+                    "description": str,   # Optional column description
+                    "data_type": str      # Column data type from ExplicitDataType
+                }
+
+        Behavior:
+            Reads from `$SYSTEM.TMSCHEMA_COLUMNS`, sorted alphabetically.
+
+        Failures:
+            - Logged and empty list returned.
+        """
         try:
             with Pyadomd(self.connection_string) as conn:
                 # First get the table ID
@@ -447,13 +607,40 @@ class PowerBIClient:
             return []
 
     def _format_cardinality(self, from_cardinality: int, to_cardinality: int) -> str:
-        """Format cardinality based on numeric codes"""
+        """
+        Format Power BI cardinality numeric codes into readable text.
+
+        Args:
+            from_cardinality (int): Outbound cardinality code.
+            to_cardinality (int): Inbound cardinality code.
+
+        Returns:
+            str: One of "One-to-Many", "Many-to-One", etc.
+
+        Mapping:
+            1  => One
+            2  => Many
+        """
         cardinality_map = {1: "One", 2: "Many"}
         from_card = cardinality_map.get(from_cardinality, "Unknown")
         to_card = cardinality_map.get(to_cardinality, "Unknown")
         return f"{from_card}-to-{to_card}"
 
     def _format_cross_filter(self, cross_filter_behavior: int) -> str:
-        """Format cross filter direction based on numeric codes"""
+        """
+        Format cross-filter direction numeric codes into readable labels.
+
+        Power BI internal numeric codes:
+            1 => Single
+            2 => Both
+            3 => Automatic
+            4 => None
+
+        Args:
+            cross_filter_behavior (int): Numeric flag from TMSCHEMA_RELATIONSHIPS.
+
+        Returns:
+            str: Readable mode name (e.g. "Single" or "Both").
+        """
         cross_filter_map = {1: "Single", 2: "Both", 3: "Automatic", 4: "None"}
         return cross_filter_map.get(cross_filter_behavior, "Unknown")
