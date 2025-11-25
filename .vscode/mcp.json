@@ -1,0 +1,15 @@
+{
+  "servers": {
+    "powerbi-mcp": {
+      "command": "uv",
+      "args": [
+        "run",
+        "pbi-mcp",
+        "--xmla-endpoint",
+        "Provider=MSOLAP;Data Source=localhost:49401;", // Example XMLA endpoint for Power BI Desktop
+        "--transport",
+        "stdio"
+      ]
+    }
+  }
+}
