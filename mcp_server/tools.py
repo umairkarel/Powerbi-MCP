@@ -8,6 +8,8 @@ from mcp.server.fastmcp import Context
 from Microsoft.AnalysisServices.AdomdClient import AdomdSchemaGuid  # type: ignore
 from pyadomd import Pyadomd
 
+from mcp_server.powerbi_client import PowerBIClient
+
 logger = logging.getLogger("pbi-mcp")
 
 
@@ -45,47 +47,40 @@ def discover_tables(ctx: Context) -> List[Dict[str, Any]]:
     Exception
         If Power BI is not connected or the query fails.
     """
-    powerbi_client = ctx.request_context.lifespan_context["powerbi_client"]
+    powerbi_client: PowerBIClient = ctx.request_context.lifespan_context["powerbi_client"]
 
     if not powerbi_client.connected:
         raise Exception("Not connected to Power BI")
-
-    powerbi_client._check_pyadomd()
 
     # Return cached tables if already discovered
     if powerbi_client.tables:
         return powerbi_client.tables
 
-    tables_list = []
+    tables = []
     try:
-        with Pyadomd(powerbi_client.connection_string) as pyadomd_conn:
-            adomd_connection = pyadomd_conn.conn
-            tables_dataset = adomd_connection.GetSchemaDataSet(AdomdSchemaGuid.Tables, None)
+        with Pyadomd(powerbi_client.connection_string) as conn:
+            tables_dataset = conn.conn.GetSchemaDataSet(AdomdSchemaGuid.Tables, None)
 
-            tables_list_obj = getattr(tables_dataset, "Tables", None)
-            if tables_list_obj and len(tables_list_obj) > 0:
-                schema_table = tables_list_obj[0]
-                for row in schema_table.Rows:
+            tables_list = getattr(tables_dataset, "Tables", None)
+            if tables_list and len(tables_list) > 0:
+                for row in tables_list[0].Rows:
                     table_name = row["TABLE_NAME"]
                     if (
                         not table_name.startswith("$")
                         and not table_name.startswith("DateTableTemplate_")
                         and not row["TABLE_SCHEMA"] == "$SYSTEM"
                     ):
-                        table_description = powerbi_client._get_table_description(table_name)
-                        table_relationships = powerbi_client._get_table_relationships(table_name)
-
-                        tables_list.append(
+                         tables.append(
                             {
                                 "name": table_name,
-                                "description": table_description or "No description available",
-                                "relationships": table_relationships,
+                                "description": powerbi_client._get_table_description(table_name) or "No description available",
+                                "relationships": powerbi_client._get_table_relationships(table_name),
                             }
                         )
 
-        powerbi_client.tables = tables_list
-        logger.info(f"Discovered {len(tables_list)} tables with relationships")
-        return tables_list
+        powerbi_client.tables = tables
+        logger.info(f"Discovered {len(tables)} tables in Power BI dataset")
+        return tables
     except Exception as e:
         logger.error(f"Failed to discover tables: {str(e)}")
         raise Exception(f"Failed to discover tables: {str(e)}")
@@ -139,12 +134,10 @@ def get_table_schema(ctx: Context, table_name: str) -> Dict[str, Any]:
     Exception
         If Power BI is not connected or schema retrieval fails.
     """
-    powerbi_client = ctx.request_context.lifespan_context["powerbi_client"]
+    powerbi_client: PowerBIClient = ctx.request_context.lifespan_context["powerbi_client"]
 
     if not powerbi_client.connected:
         raise Exception("Not connected to Power BI")
-
-    powerbi_client._check_pyadomd()
 
     try:
         with Pyadomd(powerbi_client.connection_string) as conn:
@@ -154,44 +147,38 @@ def get_table_schema(ctx: Context, table_name: str) -> Dict[str, Any]:
             try:
                 dax_query = f"EVALUATE TOPN(1, '{table_name}')"
                 cursor.execute(dax_query)
-                columns = [desc[0] for desc in cursor.description]
+                columns = [col[0] for col in cursor.description]
                 cursor.close()
 
                 column_descriptions = powerbi_client._get_column_descriptions(table_name)
 
+                description_by_name = {c["name"]: c for c in column_descriptions}
+
+                description_by_clean_name = {
+                    (c["name"].split("[")[1].replace("]", "") if "[" in c["name"] and "]" in c["name"] else c["name"]): c
+                    for c in column_descriptions
+                }
+
                 enhanced_columns = []
+
                 for col_name in columns:
-                    col_description = None
-                    col_data_type = None
+                    col_info = description_by_name.get(col_name)
 
-                    # Attempt exact metadata match
-                    for col_info in column_descriptions:
-                        if col_info["name"] == col_name:
-                            col_description = col_info["description"]
-                            col_data_type = col_info["data_type"]
-                            break
+                    if not col_info:
+                        clean_col_name = (
+                            col_name.split("[")[1].replace("]", "") 
+                            if "[" in col_name and "]" in col_name
+                            else col_name
+                        )
+                        col_info = description_by_clean_name.get(clean_col_name)
+                        if col_info:
+                            logger.debug(f"Matched column '{col_name}' with '{clean_col_name}'")
 
-                    # Fallback match removing table prefix if needed
-                    if not col_description:
-                        if "[" in col_name and "]" in col_name:
-                            clean_col_name = col_name.split("[")[1].replace("]", "")
-                        else:
-                            clean_col_name = col_name
-
-                        for col_info in column_descriptions:
-                            if col_info["name"] == clean_col_name:
-                                col_description = col_info["description"]
-                                col_data_type = col_info["data_type"]
-                                logger.debug(f"Matched column '{col_name}' with '{clean_col_name}'")
-                                break
-
-                    enhanced_columns.append(
-                        {
-                            "name": col_name,
-                            "description": col_description or "No description available",
-                            "data_type": col_data_type,
-                        }
-                    )
+                    enhanced_columns.append({
+                        "name": col_name,
+                        "description": col_info["description"] if col_info else "No description available",
+                        "data_type": col_info.get("data_type") if col_info else None,
+                    })
 
                 return {
                     "table_name": table_name,
@@ -202,7 +189,7 @@ def get_table_schema(ctx: Context, table_name: str) -> Dict[str, Any]:
 
             except Exception:
                 cursor.close()
-                measure_info = powerbi_client.get_measures_for_table(table_name)
+                measure_info = get_measures_for_table(table_name)
                 measure_info["description"] = table_description or "No description available"
                 return measure_info
 
@@ -254,45 +241,58 @@ def get_measures_for_table(ctx: Context, table_name: str) -> Dict[str, Any]:
             "error": str
         }
     """
-    powerbi_client = ctx.request_context.lifespan_context["powerbi_client"]
+    powerbi_client: PowerBIClient = ctx.request_context.lifespan_context["powerbi_client"]
 
     if not powerbi_client.connected:
         raise Exception("Not connected to Power BI")
 
-    powerbi_client._check_pyadomd()
     try:
         with Pyadomd(powerbi_client.connection_string) as conn:
-            id_cursor = conn.cursor()
-            id_query = f"SELECT [ID] FROM $SYSTEM.TMSCHEMA_TABLES WHERE [Name] = '{table_name}'"
-            id_cursor.execute(id_query)
-            table_id_result = id_cursor.fetchone()
-            id_cursor.close()
+            with conn.cursor() as cur:
+                # Query table ID (parameterized to avoid injection)
+                cur.execute(
+                    "SELECT [ID] FROM $SYSTEM.TMSCHEMA_TABLES WHERE [Name] = ?",
+                    (table_name,)
+                )
+                row = cur.fetchone()
 
-            if not table_id_result:
-                return {"table_name": table_name, "type": "unknown", "measures": []}
+                if not row:
+                    return {
+                        "table_name": table_name,
+                        "type": "unknown",
+                        "measures": [],
+                    }
 
-            table_id = list(table_id_result)[0]
+                table_id = row[0]
 
-            measure_cursor = conn.cursor()
-            measure_query = (
-                f"SELECT [Name], [Expression] "
-                f"FROM $SYSTEM.TMSCHEMA_MEASURES "
-                f"WHERE [TableID] = {table_id} "
-                f"ORDER BY [Name]"
-            )
-            measure_cursor.execute(measure_query)
-            measures = measure_cursor.fetchall()
-            measure_cursor.close()
+                # Fetch measures for this table
+                cur.execute(
+                    """
+                    SELECT [Name], [Expression]
+                    FROM $SYSTEM.TMSCHEMA_MEASURES
+                    WHERE [TableID] = ?
+                    ORDER BY [Name]
+                    """,
+                    (table_id,)
+                )
+                measures = cur.fetchall()
 
-            return {
-                "table_name": table_name,
-                "type": "measure_table",
-                "measures": [{"name": m[0], "dax": m[1]} for m in measures],
-            }
+                return {
+                    "table_name": table_name,
+                    "type": "measure_table",
+                    "measures": [
+                        {"name": name, "dax": expr}
+                        for name, expr in measures
+                    ],
+                }
 
     except Exception as e:
-        logger.error(f"Failed to get measures for table '{table_name}': {str(e)}")
-        return {"table_name": table_name, "type": "error", "error": str(e)}
+        logger.error(f"Failed to get measures for table '{table_name}': {e}")
+        return {
+            "table_name": table_name,
+            "type": "error",
+            "error": str(e),
+        }
 
 
 def execute_dax_query(ctx: Context, dax_query: str) -> List[Dict[str, Any]]:
@@ -324,29 +324,26 @@ def execute_dax_query(ctx: Context, dax_query: str) -> List[Dict[str, Any]]:
     Exception
         If Power BI is not connected or query execution fails.
     """
-    powerbi_client = ctx.request_context.lifespan_context["powerbi_client"]
+    powerbi_client: PowerBIClient = ctx.request_context.lifespan_context["powerbi_client"]
 
     if not powerbi_client.connected:
         raise Exception("Not connected to Power BI")
-
-    powerbi_client._check_pyadomd()
 
     logger.info(f"Executing DAX query: {dax_query}")
 
     try:
         with Pyadomd(powerbi_client.connection_string) as conn:
-            cursor = conn.cursor()
-            cursor.execute(dax_query)
+            with conn.cursor() as cursor:
+                cursor.execute(dax_query)
 
-            headers = [desc[0] for desc in cursor.description]
-            rows = cursor.fetchall()
-            cursor.close()
+                headers = [col[0] for col in cursor.description]
+                results = [dict(zip(headers, row)) for row in cursor.fetchall()]
 
-            results = [dict(zip(headers, row)) for row in rows]
-
-            logger.info(f"Query returned {len(results)} rows")
-            return results
+        logger.info(f"Query returned {len(results)} rows")
+        return results
 
     except Exception as e:
-        logger.error(f"DAX query failed: {str(e)}")
-        raise Exception(f"DAX query failed: {str(e)}")
+        error_msg = f"DAX query failed: {e}"
+        logger.error(error_msg)
+        raise Exception(error_msg)
+

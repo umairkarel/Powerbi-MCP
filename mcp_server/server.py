@@ -51,6 +51,7 @@ async def lifespan(server: FastMCP):
         logger.error(f"Error initializing PowerBI client: {e}")
         yield {"powerbi_client": powerbiClient}
     finally:
+        powerbiClient.connected = False
         logger.info("PowerBI client closed")
 
 
